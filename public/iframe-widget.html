@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Task Preflight Health Widget</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <style>
+      body {
+        min-height: auto;
+        padding: 12px;
+        background: var(--bg);
+      }
+    </style>
+  </head>
+  <body>
+    <section aria-label="Preflight health check">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div>
+          <strong style="font-size:13px;">Environment Health Widget</strong>
+          <div id="widget-task-id" class="mono" style="font-size:11px;color:var(--muted);"></div>
+        </div>
+        <button id="run-preflight-btn" class="btn sm" type="button">Run Preflight Check</button>
+      </div>
+      <p id="preflight-status" role="status" style="margin:12px 0 0;font-size:13px;color:var(--muted);">
+        Status: Idle — click Run Preflight Check to verify sandbox readiness.
+      </p>
+    </section>
+
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const taskId = params.get("taskId") || "unknown";
+      document.getElementById("widget-task-id").textContent = "task_id=" + taskId;
+
+      document.getElementById("run-preflight-btn").addEventListener("click", async () => {
+        const statusEl = document.getElementById("preflight-status");
+        statusEl.textContent = "Running preflight check...";
+        try {
+          const res = await fetch("/api/health");
+          if (res.ok) {
+            statusEl.textContent = "Preflight passed for " + taskId + " (sandbox healthy)";
+            statusEl.style.color = "var(--accent)";
+            window.parent.postMessage({ type: "preflight-complete", taskId }, window.location.origin);
+          } else {
+            statusEl.textContent = "Preflight failed (" + res.status + ")";
+            statusEl.style.color = "var(--danger)";
+          }
+        } catch {
+          statusEl.textContent = "Preflight network error";
+          statusEl.style.color = "var(--danger)";
+        }
+      });
+    </script>
+  </body>
+</html>

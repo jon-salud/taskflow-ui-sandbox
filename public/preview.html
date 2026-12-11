@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Task Print Preview · TaskFlow</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      try {
+        const t = localStorage.getItem("tf-ui.theme");
+        document.documentElement.dataset.theme = t === "light" ? "light" : "dark";
+      } catch {
+        document.documentElement.dataset.theme = "dark";
+      }
+    </script>
+  </head>
+  <body>
+    <main class="app-main" style="max-width:720px;">
+      <div class="page-head">
+        <div>
+          <h1>Task Print Preview</h1>
+          <p id="preview-meta" class="mono">Loading task snapshot...</p>
+        </div>
+        <button id="print-btn" class="btn secondary" type="button" onclick="window.print()">
+          Print / Save PDF
+        </button>
+      </div>
+      <article id="preview-body" class="panel">
+        <p>Fetching task details...</p>
+      </article>
+    </main>
+
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const id = params.get("id") || "";
+      const sessionId = params.get("session") || sessionStorage.getItem("tf-ui.sessionId") || "default-public";
+      const bodyEl = document.getElementById("preview-body");
+      const metaEl = document.getElementById("preview-meta");
+
+      function esc(str) {
+        return String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      fetch("/api/tasks/" + encodeURIComponent(id), {
+        credentials: "same-origin",
+        headers: { "X-Session-Id": sessionId },
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        })
+        .then((data) => {
+          const t = data.task;
+          metaEl.textContent = t.id + " · tenant=" + t.tenantId + " · session=" + sessionId;
+          bodyEl.innerHTML =
+            '<h2 style="margin-top:0;">' + esc(t.title) + "</h2>" +
+            '<p>' + esc(t.description || "No description provided.") + "</p>" +
+            '<dl style="display:grid;grid-template-columns:120px 1fr;gap:8px;font-size:13px;">' +
+            "<dt>Status</dt><dd class=\"mono\">" + esc(t.status) + "</dd>" +
+            "<dt>Priority</dt><dd class=\"mono\">" + esc(t.priority) + "</dd>" +
+            "<dt>Assignee</dt><dd class=\"mono\">" + esc(t.assignee) + "</dd>" +
+            "<dt>Due Date</dt><dd class=\"mono\">" + esc(t.dueDate || "None") + "</dd>" +
+            "<dt>Tags</dt><dd class=\"mono\">" + esc((t.tags || []).join(", ") || "None") + "</dd>" +
+            "</dl>";
+        })
+        .catch((err) => {
+          metaEl.textContent = "Unable to load preview";
+          bodyEl.innerHTML = '<div class="alert error">Failed to load task: ' + esc(err.message) + "</div>";
+        });
+    </script>
+  </body>
+</html>

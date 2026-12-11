@@ -1,15 +1,42 @@
-# TaskFlow Web UI + API Hybrid Sandbox (`ui-sandbox.jonsalud.net`)
+# TaskFlow Web UI + API Hybrid Sandbox
 
-Purpose-built Playwright E2E training sandbox running on **Cloudflare Workers Static Assets + Hono + D1**. Designed to pair with Course 02 (**Playwright UI & Flake-Free E2E Testing**):
+Purpose-built Playwright E2E training sandbox running on **Cloudflare Workers Static Assets + Hono + D1**, paired with the **Playwright UI & Flake-Free E2E Testing** course.
 
-- **Hosted mode (`ui-sandbox.jonsalud.net`, `$0/month` Free tier):** Zero-install T1–T2 exploration and single-run smoke checks with `X-Session-Id` isolation and atomic D1 `ROW_COST` metering (`80,000` D1 rows written / `85,000` requests daily soft caps).
-- **Local Twin / GitHub Codespaces:** Identical Worker + SPA + D1 SQLite running locally on `http://127.0.0.1:8789` so parallel Playwright suites (`--workers=4`), `--repeat-each=10` race reproduction, Linux Docker visual baselines, and CI runs consume **`0` hosted quota**.
+**One sandbox runs everything:** booting this repository starts **both** the TaskFlow Web UI SPA and its `/api/*` backend together on port `8789` — you do not need to run `taskflow-api-sandbox` separately.
+
+- **Hosted exploration target:** [https://ui-sandbox.jonsalud.net](https://ui-sandbox.jonsalud.net) (great for quick browser inspection; subject to shared daily usage limits).
+- **Local Twin / GitHub Codespaces:** Identical Web UI + `/api/*` + D1 SQLite running on `http://127.0.0.1:8789` for unlimited automated suites (`--workers=4`), `--repeat-each=10` race reproduction, visual baselines, and CI runs.
 
 ---
 
-## 1. Local Twin Quick Start
+## Training Setup
 
-Requires Node `>= 22.19.0` (Wrangler 4 requirement).
+### Option A — GitHub Codespaces (Zero Local Install, Recommended)
+
+1. Click **Use this template** (or open [jon-salud/taskflow-ui-sandbox](https://github.com/jon-salud/taskflow-ui-sandbox)) → **Code → Codespaces → Create codespace on main**.
+2. Wait ~1 minute while `.devcontainer/devcontainer.json` installs Node `24` LTS + Python `3.12`, creates `.dev.vars`, runs `npm ci`, generates Wrangler types, and applies the local D1 migration automatically.
+3. In Terminal 1, start both the Web UI and `/api/*` backend:
+   ```bash
+   npm run dev
+   ```
+4. In Terminal 2, verify the sandbox is healthy:
+   ```bash
+   npm run verify
+   ```
+5. Install Playwright Chromium inside the Codespace (for TypeScript `@playwright/test` or Python `pytest-playwright`):
+   ```bash
+   # TypeScript
+   npx playwright install --with-deps chromium
+   # Or Python
+   playwright install --with-deps chromium
+   ```
+6. **URLs in Codespaces:**
+   - Inside the Codespace terminal, point all Playwright `baseURL` settings at `http://127.0.0.1:8789`.
+   - To view the TaskFlow Web UI in your desktop browser, open port `8789` from the **Ports** tab (`https://<codespace>-8789.app.github.dev`). If external desktop tools need access, set port `8789` visibility to **Public**.
+
+### Option B — Local Machine
+
+Requires **Node.js `>= 22.19.0`** (Node `24` LTS recommended).
 
 ```bash
 git clone https://github.com/jon-salud/taskflow-ui-sandbox.git
@@ -21,15 +48,11 @@ npx wrangler d1 migrations apply DB --local -y
 npm run dev
 ```
 
-Open `http://127.0.0.1:8789` in your browser.
-
-### GitHub Codespaces Notes
-- Inside the Codespaces terminal, run tests against `http://127.0.0.1:8789`.
-- To open the UI in your desktop browser, use the **Ports** tab forwarded URL for port `8789` (if external tools hit it, set port visibility to **Public**).
+Open `http://127.0.0.1:8789` in your browser, and run `npm run verify` in a second terminal.
 
 ---
 
-## 2. Synthetic Demo Accounts (Zero PII)
+## Synthetic Demo Accounts (Zero PII)
 
 | Role | Tenant | Email | Password | Permissions |
 |---|---|---|---|---|
@@ -40,25 +63,25 @@ Open `http://127.0.0.1:8789` in your browser.
 
 ---
 
-## 3. Opt-In Bug Modes
+## Opt-In Bug Modes
 
 Activate via the **Sandbox Controls** drawer, URL query (`?bug=slow-hydration,visual-shift`), or `X-Bug-Mode` header:
 
-| Bug Mode | Behavior | Primary Course Topic |
+| Bug Mode | Behavior | Course Module |
 |---|---|---|
-| `slow-hydration` | 900ms loading skeleton before Board hydration | T2 Auto-Waiting |
-| `dom-reorder` | Inserts announcement banner + shifts column order after 350ms | T2 Resilient Locators |
-| `stale-dom` | Re-mounts Board container mid-filter | T3 Dynamic UI |
-| `flaky-toast` | Dismisses toast notifications in 450ms | T3 Dynamic UI |
-| `network-500` | Task mutations return HTTP `500` + Board optimistic rollback | T4 Network Mocking |
-| `auth-expiry` | Returns `401 SESSION_EXPIRED` mid-session | T5 Auth Hygiene |
-| `cross-tenant-ui` | Leaks `globex` tasks into `acme` workspace views | T5 Role/Tenant Isolation |
-| `visual-shift` | Shifts Release CTA `12px` and clips badge text on `/visual` | T7 Visual Regression |
-| `race-condition` | Out-of-order search latency overwrites newer results | T8 Trace Viewer Forensics |
+| `slow-hydration` | 900ms loading skeleton before Board hydration | Module A2 |
+| `dom-reorder` | Inserts announcement banner + shifts column order after 350ms | Module A2 |
+| `stale-dom` | Re-mounts Board container mid-filter | Module A3 |
+| `flaky-toast` | Dismisses toast notifications in 450ms | Module A3 |
+| `network-500` | Task mutations return HTTP `500` + Board optimistic rollback | Module A4 |
+| `auth-expiry` | Returns `401 SESSION_EXPIRED` mid-session | Module B1 |
+| `cross-tenant-ui` | Leaks `globex` tasks into `acme` workspace views | Module B1 |
+| `visual-shift` | Shifts Release CTA `12px` and clips badge text on `/visual` | Module B3 |
+| `race-condition` | Out-of-order search latency overwrites newer results | Module B4 |
 
 ---
 
-## 4. API + UI Hybrid Seeding Pattern (Topic 4)
+## API + UI Hybrid Seeding Pattern (Module A4)
 
 Use `APIRequestContext` to reset and seed per-worker `X-Session-Id` state before `page.goto()`:
 
@@ -76,7 +99,7 @@ curl -s -X POST http://127.0.0.1:8789/api/session/reset \
 
 ---
 
-## 5. Linux Docker Visual Baseline Parity (Topic 7)
+## Linux Docker Visual Baseline Parity (Module B3)
 
 Run snapshot comparisons inside Microsoft's pinned Playwright Linux container so local macOS/Windows font hinting matches GitHub Actions Ubuntu runners:
 
@@ -88,21 +111,15 @@ docker run --rm --network host -v "$PWD:/work" -w /work \
 
 ---
 
-## 6. Verification & Production Deployment
+## Self-Hosting on Cloudflare Workers (Optional)
 
-Run the automated end-to-end verification suite:
+Run local checks first (`npm run typecheck && npm run verify`), or deploy your own copy:
 
 ```bash
-npm run typecheck
-npm run verify
+npx wrangler login
+npx wrangler d1 create playwright-ui-sandbox-db
+# Copy the returned database_id into wrangler.jsonc
+npx wrangler d1 migrations apply DB --remote
+npm run deploy
+npx wrangler secret put SANDBOX_SIGNING_SECRET
 ```
-
-To deploy to `ui-sandbox.jonsalud.net`:
-1. Create the D1 database (`npx wrangler d1 create playwright-ui-sandbox-db`).
-2. Copy `deploy/ui-sandbox.wrangler.example.jsonc` to `deploy/ui-sandbox.deploy.jsonc` (gitignored) and set `database_id`.
-3. Apply remote migrations, set `SANDBOX_SIGNING_SECRET`, and deploy:
-   ```bash
-   npx wrangler d1 migrations apply DB --remote --config deploy/ui-sandbox.deploy.jsonc
-   npx wrangler secret put SANDBOX_SIGNING_SECRET --config deploy/ui-sandbox.deploy.jsonc
-   npx wrangler deploy --config deploy/ui-sandbox.deploy.jsonc
-   ```

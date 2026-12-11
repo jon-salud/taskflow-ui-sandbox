@@ -103,7 +103,7 @@ function quotaExceededResponse(c: Context<{ Bindings: Env; Variables: AppVariabl
       error: "DAILY_QUOTA_EXCEEDED",
       reason,
       message:
-        "Daily hosted sandbox Free-tier safety cap reached. Clone or run the identical Local Twin instead.",
+        "Daily hosted sandbox limit reached. Run the Local Twin or GitHub Codespaces for unlimited local practice.",
       retryAfterSeconds: retryAfter,
       localTwinUrl: c.env.LOCAL_TWIN_REPO_URL || "https://github.com/jon-salud/taskflow-ui-sandbox",
     },

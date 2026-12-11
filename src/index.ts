@@ -10,23 +10,28 @@ import {
   type AuthUser,
 } from "./auth";
 import {
+  calcDeleteTasksRows,
+  calcSessionClearRows,
+  calcSessionResetRows,
   chargeRequest,
   getBudgetConfig,
-  recordRowsWritten,
   ROW_COST,
   secondsUntilUtcMidnight,
   type BudgetEnv,
 } from "./budget";
 import {
   addComment,
+  countCommentsForTasks,
   createTask,
   deleteTask,
   ensureSession,
+  getSessionRowCounts,
   getTaskById,
   listTasks,
+  MAX_COMMENTS_PER_TASK,
+  MAX_TASKS_PER_SESSION,
   purgeExpiredSessions,
   resetSession,
-  sessionExists,
   updateTask,
   type AttachmentMeta,
   type TaskPriority,
@@ -118,13 +123,24 @@ async function chargeAndEnsureSession(
 ): Promise<Response | null> {
   const cfg = getBudgetConfig(c.env);
   const sessionId = parseSessionId(c.req.header("X-Session-Id"));
-  const exists = seedSessionIfMissing ? await sessionExists(c.env.DB, sessionId) : true;
-  const totalCost = exists ? baseCost : baseCost + ROW_COST.sessionSeed;
-  const result = await chargeRequest(c.env.DB, cfg, totalCost);
+  const counts = seedSessionIfMissing
+    ? await getSessionRowCounts(c.env.DB, sessionId)
+    : { exists: true, expired: false, sessions: 0, tasks: 0, comments: 0 };
+
+  let extraCost = 0;
+  if (seedSessionIfMissing) {
+    if (!counts.exists) {
+      extraCost = ROW_COST.sessionSeed;
+    } else if (counts.expired) {
+      extraCost = calcSessionClearRows(counts) + ROW_COST.sessionSeed;
+    }
+  }
+
+  const result = await chargeRequest(c.env.DB, cfg, baseCost + extraCost);
   if (!result.allowed) {
     return quotaExceededResponse(c, result.reason);
   }
-  if (seedSessionIfMissing && !exists) {
+  if (seedSessionIfMissing && (!counts.exists || counts.expired)) {
     await ensureSession(c.env.DB, sessionId, getTtlHours(c.env));
   }
   c.set("sessionId", sessionId);
@@ -250,10 +266,11 @@ app.post("/api/session/reset", async (c) => {
   if (authError) return authError;
 
   const cfg = getBudgetConfig(c.env);
-  const res = await chargeRequest(c.env.DB, cfg, ROW_COST.sessionReset);
+  const sessionId = c.get("sessionId");
+  const counts = await getSessionRowCounts(c.env.DB, sessionId);
+  const res = await chargeRequest(c.env.DB, cfg, calcSessionResetRows(counts));
   if (!res.allowed) return quotaExceededResponse(c, res.reason);
 
-  const sessionId = c.get("sessionId");
   await resetSession(c.env.DB, sessionId, getTtlHours(c.env));
   return c.json({ ok: true, sessionId, message: "Session reset to deterministic seed state." });
 });
@@ -341,14 +358,25 @@ app.post("/api/tasks", async (c) => {
     );
   }
 
-  const denied = await chargeAndEnsureSession(c, ROW_COST.taskInsert, true);
-  if (denied) return denied;
-
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
   const title = typeof body?.title === "string" ? body.title.trim() : "";
   if (title.length < 3) {
     return c.json({ error: "VALIDATION_ERROR", message: "Task title must be at least 3 characters." }, 400);
   }
+
+  const sessionCounts = await getSessionRowCounts(c.env.DB, c.get("sessionId"));
+  if (sessionCounts.exists && !sessionCounts.expired && sessionCounts.tasks >= MAX_TASKS_PER_SESSION) {
+    return c.json(
+      {
+        error: "SESSION_LIMIT_REACHED",
+        message: `Maximum ${MAX_TASKS_PER_SESSION} tasks per session reached. Reset session to continue.`,
+      },
+      400,
+    );
+  }
+
+  const denied = await chargeAndEnsureSession(c, ROW_COST.taskInsert, true);
+  if (denied) return denied;
 
   const status: TaskStatus =
     typeof body?.status === "string" && VALID_STATUSES.has(body.status as TaskStatus)
@@ -458,13 +486,20 @@ app.delete("/api/tasks/:id", async (c) => {
     return c.json({ error: "FORBIDDEN", message: "Viewer role is read-only." }, 403);
   }
 
-  const denied = await chargeAndEnsureSession(c, ROW_COST.taskDelete, true);
+  const sessionId = c.get("sessionId");
+  const taskId = c.req.param("id");
+  const commentCount = await countCommentsForTasks(c.env.DB, sessionId, [taskId]);
+  const denied = await chargeAndEnsureSession(
+    c,
+    calcDeleteTasksRows(1, commentCount + 1),
+    true,
+  );
   if (denied) return denied;
 
   const ok = await deleteTask(
     c.env.DB,
-    c.get("sessionId"),
-    c.req.param("id"),
+    sessionId,
+    taskId,
     user.tenantId,
     c.get("bugModes").has("cross-tenant-ui"),
   );
@@ -486,26 +521,38 @@ app.post("/api/tasks/bulk", async (c) => {
     return c.json({ error: "SIMULATED_500", message: "Simulated server failure." }, 500);
   }
 
-  const denied = await chargeAndEnsureSession(c, ROW_COST.taskBulk, true);
-  if (denied) return denied;
-
   const body = await c.req.json<{ action?: string; ids?: string[]; status?: TaskStatus }>().catch(() => null);
-  const ids = Array.isArray(body?.ids) ? body.ids.slice(0, 10) : [];
+  const ids = Array.isArray(body?.ids) ? [...new Set(body.ids.filter(Boolean))].slice(0, 10) : [];
   if (ids.length === 0) return c.json({ error: "VALIDATION_ERROR", message: "Select at least one task." }, 400);
 
+  const isStatusAction = body?.action === "status" && Boolean(body.status && VALID_STATUSES.has(body.status));
+  const isDeleteAction = body?.action === "delete";
+  if (!isStatusAction && !isDeleteAction) {
+    return c.json({ error: "VALIDATION_ERROR", message: "Invalid bulk action." }, 400);
+  }
+
+  const sessionId = c.get("sessionId");
+  const baseCost = isStatusAction
+    ? ROW_COST.budgetUpdate + ids.length * ROW_COST.taskRow
+    : calcDeleteTasksRows(
+        ids.length,
+        (await countCommentsForTasks(c.env.DB, sessionId, ids)) + ids.length,
+      );
+
+  const denied = await chargeAndEnsureSession(c, baseCost, true);
+  if (denied) return denied;
+
   let affected = 0;
-  if (body?.action === "status" && body.status && VALID_STATUSES.has(body.status)) {
+  if (isStatusAction && body?.status) {
     for (const id of ids) {
-      const updated = await updateTask(c.env.DB, c.get("sessionId"), id, user.tenantId, { status: body.status });
+      const updated = await updateTask(c.env.DB, sessionId, id, user.tenantId, { status: body.status });
       if (updated) affected += 1;
     }
-  } else if (body?.action === "delete") {
+  } else {
     for (const id of ids) {
-      const removed = await deleteTask(c.env.DB, c.get("sessionId"), id, user.tenantId);
+      const removed = await deleteTask(c.env.DB, sessionId, id, user.tenantId);
       if (removed) affected += 1;
     }
-  } else {
-    return c.json({ error: "VALIDATION_ERROR", message: "Invalid bulk action." }, 400);
   }
 
   return c.json({ ok: true, affected });
@@ -520,17 +567,30 @@ app.post("/api/tasks/:id/comments", async (c) => {
     return c.json({ error: "FORBIDDEN", message: "Viewer role cannot add comments." }, 403);
   }
 
-  const denied = await chargeAndEnsureSession(c, ROW_COST.commentInsert, true);
-  if (denied) return denied;
-
   const body = await c.req.json<{ body?: string }>().catch(() => null);
   const text = typeof body?.body === "string" ? body.body.trim() : "";
   if (!text) return c.json({ error: "VALIDATION_ERROR", message: "Comment cannot be empty." }, 400);
 
+  const sessionId = c.get("sessionId");
+  const taskId = c.req.param("id");
+  const commentCount = await countCommentsForTasks(c.env.DB, sessionId, [taskId]);
+  if (commentCount >= MAX_COMMENTS_PER_TASK) {
+    return c.json(
+      {
+        error: "TASK_COMMENT_LIMIT_REACHED",
+        message: `Maximum ${MAX_COMMENTS_PER_TASK} comments per task reached.`,
+      },
+      400,
+    );
+  }
+
+  const denied = await chargeAndEnsureSession(c, ROW_COST.commentInsert, true);
+  if (denied) return denied;
+
   const comment = await addComment(
     c.env.DB,
-    c.get("sessionId"),
-    c.req.param("id"),
+    sessionId,
+    taskId,
     user.tenantId,
     user.email,
     text.slice(0, 500),
@@ -600,13 +660,6 @@ app.get("*", async (c) => {
 export default {
   fetch: app.fetch,
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(
-      (async () => {
-        const rows = await purgeExpiredSessions(env.DB);
-        if (rows > 0) {
-          await recordRowsWritten(env.DB, rows);
-        }
-      })(),
-    );
+    ctx.waitUntil(purgeExpiredSessions(env.DB, getBudgetConfig(env)));
   },
 };

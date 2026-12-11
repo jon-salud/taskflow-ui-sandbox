@@ -1,3 +1,14 @@
+import {
+  calcSessionClearRows,
+  reserveRows,
+  ROW_COST,
+  type BudgetConfig,
+  type SessionRowCounts,
+} from "./budget";
+
+export const MAX_TASKS_PER_SESSION = 50;
+export const MAX_COMMENTS_PER_TASK = 25;
+
 export type TaskStatus = "todo" | "in_progress" | "review" | "done";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 
@@ -96,6 +107,55 @@ function rowToComment(row: CommentRow): TaskCommentRecord {
     body: row.body,
     createdAt: row.created_at,
   };
+}
+
+export async function getSessionRowCounts(
+  db: D1Database,
+  sessionId: string,
+): Promise<SessionRowCounts> {
+  const [sessRow, tasksRow, commentsRow] = await Promise.all([
+    db
+      .prepare("SELECT expires_at FROM sessions WHERE session_id = ?")
+      .bind(sessionId)
+      .first<{ expires_at: number }>(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE session_id = ?")
+      .bind(sessionId)
+      .first<{ cnt: number }>(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM task_comments WHERE session_id = ?")
+      .bind(sessionId)
+      .first<{ cnt: number }>(),
+  ]);
+
+  const exists = Boolean(sessRow);
+  const expired = Boolean(sessRow && sessRow.expires_at <= Date.now());
+  return {
+    exists,
+    expired,
+    sessions: exists ? 1 : 0,
+    tasks: tasksRow?.cnt ?? 0,
+    comments: commentsRow?.cnt ?? 0,
+  };
+}
+
+export async function countCommentsForTasks(
+  db: D1Database,
+  sessionId: string,
+  taskIds: string[],
+): Promise<number> {
+  const uniqueIds = [...new Set(taskIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return 0;
+
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM task_comments WHERE session_id = ? AND task_id IN (${placeholders})`,
+    )
+    .bind(sessionId, ...uniqueIds)
+    .first<{ cnt: number }>();
+
+  return row?.cnt ?? 0;
 }
 
 export async function sessionExists(db: D1Database, sessionId: string): Promise<boolean> {
@@ -599,26 +659,40 @@ export async function addComment(
   };
 }
 
-export async function purgeExpiredSessions(db: D1Database): Promise<number> {
+export interface PurgeResult {
+  purgedSessions: number;
+  reservedRows: number;
+  stoppedOnBudget: boolean;
+}
+
+export async function purgeExpiredSessions(
+  db: D1Database,
+  cfg: BudgetConfig,
+): Promise<PurgeResult> {
   const nowMs = Date.now();
   const expired = await db
-    .prepare("SELECT session_id FROM sessions WHERE expires_at <= ? LIMIT 100")
+    .prepare("SELECT session_id FROM sessions WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT 100")
     .bind(nowMs)
     .all<{ session_id: string }>();
 
   const ids = (expired.results ?? []).map((r) => r.session_id);
-  if (ids.length === 0) return 0;
+  let purgedSessions = 0;
+  let reservedRows = 0;
+  let stoppedOnBudget = false;
 
-  let rowsTouched = 0;
   for (const sid of ids) {
-    const res = await db.batch([
-      db.prepare("DELETE FROM task_comments WHERE session_id = ?").bind(sid),
-      db.prepare("DELETE FROM tasks WHERE session_id = ?").bind(sid),
-      db.prepare("DELETE FROM sessions WHERE session_id = ?").bind(sid),
-    ]);
-    for (const r of res) {
-      rowsTouched += (r.meta?.changes ?? 0) * 2;
+    const counts = await getSessionRowCounts(db, sid);
+    const neededRows = ROW_COST.budgetUpdate + calcSessionClearRows(counts);
+    const reservation = await reserveRows(db, cfg, neededRows);
+    if (!reservation.allowed) {
+      stoppedOnBudget = true;
+      break;
     }
+
+    await clearSessionData(db, sid);
+    purgedSessions += 1;
+    reservedRows += neededRows;
   }
-  return Math.max(rowsTouched, ids.length);
+
+  return { purgedSessions, reservedRows, stoppedOnBudget };
 }

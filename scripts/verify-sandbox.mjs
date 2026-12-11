@@ -167,6 +167,26 @@ async function runTests() {
   assert.equal(bulkRes.res.status, 200);
   assert.equal(bulkRes.body.affected, 1);
 
+  // Accumulate extra comments on newId and verify delete + reset handle multi-row cleanup cleanly
+  for (let i = 0; i < 4; i++) {
+    const c = await jsonReq(`/api/tasks/${newId}/comments`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${alice.body.token}`,
+        "X-Session-Id": "sess-verify-a",
+      },
+      body: JSON.stringify({ body: `Extra comment ${i}` }),
+    });
+    assert.equal(c.res.status, 201);
+  }
+  const delRes = await jsonReq(`/api/tasks/${newId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${alice.body.token}`, "X-Session-Id": "sess-verify-a" },
+  });
+  assert.equal(delRes.res.status, 200);
+  assert.equal(delRes.body.deleted, true);
+
   // 6. Bug modes
   const err500 = await jsonReq("/api/tasks", {
     method: "POST",

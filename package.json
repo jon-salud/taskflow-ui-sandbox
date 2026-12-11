@@ -12,7 +12,7 @@
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
-    "verify": "node scripts/verify-sandbox.mjs",
+    "verify": "node scripts/verify-budget.mjs && node scripts/verify-sandbox.mjs",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

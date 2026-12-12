@@ -173,6 +173,30 @@ async function main() {
   // Verify clear calculation helper matches
   assert.equal(calcSessionClearRows({ sessions: 1, tasks: 2, comments: 4 }), 3 + 6 + 12);
 
+  // 4. Verify maxRunRows stops cron before deleting a session that exceeds the run cap
+  const exp3 = "sess_exp_3";
+  sqlite
+    .prepare("INSERT INTO sessions (session_id, created_at, expires_at) VALUES (?, ?, ?)")
+    .run(exp3, now - 10_000, now - 500);
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, session_id, tenant_id, title, description, status, priority, assignee, tags_json, due_date, attachment_json, created_by, created_at, updated_at)
+       VALUES ('t_exp3', ?, 'acme', 'Expired 3', '', 'todo', 'low', 'alice@acme.test', '[]', NULL, NULL, 'usr_alice', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')`,
+    )
+    .run(exp3);
+  for (let k = 1; k <= 10; k++) {
+    sqlite
+      .prepare(
+        `INSERT INTO task_comments (id, session_id, task_id, tenant_id, author_email, body, created_at)
+         VALUES (?, ?, 't_exp3', 'acme', 'alice@acme.test', 'old', '2026-12-11T00:00:00Z')`,
+      )
+      .run(`ce_${exp3}_${k}`, exp3);
+  }
+  const runCapRes = await purgeExpiredSessions(db, { requestLimit: 100, rowLimit: 200 }, 20);
+  assert.deepEqual(runCapRes, { purgedSessions: 0, reservedRows: 0, stoppedOnBudget: true });
+  assert.equal((await getSessionRowCounts(db, exp2)).exists, true);
+  assert.equal((await getSessionRowCounts(db, exp3)).exists, true);
+
   console.log("ALL BUDGET & CRON PRE-CHARGE CHECKS PASSED.");
 }
 

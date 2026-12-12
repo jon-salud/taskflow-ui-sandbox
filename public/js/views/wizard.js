@@ -227,7 +227,7 @@ export function renderWizard(container, ctx) {
         if (!file) return;
         let preview = "";
         try {
-          preview = (await file.text()).slice(0, 300);
+          preview = (await file.slice(0, 1024).text()).slice(0, 300);
         } catch {
           preview = "[binary file]";
         }

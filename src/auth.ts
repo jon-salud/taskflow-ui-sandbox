@@ -108,6 +108,7 @@ export async function authenticateDemoUser(
   email: string,
   password: string,
 ): Promise<AuthUser | null> {
+  if (email.length > 120 || password.length > 128) return null;
   const normalizedEmail = email.trim().toLowerCase();
   let matched: DemoAccount | null = null;
 

@@ -216,19 +216,31 @@ export async function renderTable(container, ctx) {
   }
 
   container.querySelector("#export-csv-btn").addEventListener("click", async () => {
-    const all = await apiFetch("/api/tasks?page=1&pageSize=100");
-    const header = "id,title,status,priority,assignee,dueDate";
-    const lines = all.items.map((t) =>
-      [t.id, t.title, t.status, t.priority, t.assignee, t.dueDate || ""]
-        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-        .join(","),
-    );
-    triggerDownload("taskflow-export.csv", "text/csv;charset=utf-8", [header, ...lines].join("\n"));
+    try {
+      const all = await apiFetch("/api/tasks?page=1&pageSize=100");
+      const header = "id,title,status,priority,assignee,dueDate";
+      const lines = all.items.map((t) =>
+        [t.id, t.title, t.status, t.priority, t.assignee, t.dueDate || ""]
+          .map((v) => {
+            const s = String(v);
+            const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+            return `"${safe.replace(/"/g, '""')}"`;
+          })
+          .join(","),
+      );
+      triggerDownload("taskflow-export.csv", "text/csv;charset=utf-8", [header, ...lines].join("\n"));
+    } catch (err) {
+      ctx.toast(err.message || "CSV export failed", "error");
+    }
   });
 
   container.querySelector("#export-json-btn").addEventListener("click", async () => {
-    const all = await apiFetch("/api/tasks?page=1&pageSize=100");
-    triggerDownload("taskflow-export.json", "application/json", JSON.stringify(all.items, null, 2));
+    try {
+      const all = await apiFetch("/api/tasks?page=1&pageSize=100");
+      triggerDownload("taskflow-export.json", "application/json", JSON.stringify(all.items, null, 2));
+    } catch (err) {
+      ctx.toast(err.message || "JSON export failed", "error");
+    }
   });
 
   await loadPage();

@@ -120,11 +120,19 @@ export async function renderDetail(container, ctx, taskId) {
     const errEl = container.querySelector("#detail-err");
 
     container.querySelector("#download-att-btn")?.addEventListener("click", () => {
-      const blob = new Blob([task.attachment.preview || ""], { type: task.attachment.mimeType || "text/plain" });
+      const safeExts = new Set(["txt", "json", "csv", "md", "log", "png", "jpg", "jpeg", "pdf"]);
+      const rawName = String(task.attachment.name || "attachment.txt")
+        .replace(/[\u0000-\u001f\u007f/\\]/g, "_")
+        .trim()
+        .slice(0, 120) || "attachment.txt";
+      const dotIdx = rawName.lastIndexOf(".");
+      const ext = dotIdx > 0 ? rawName.slice(dotIdx + 1).toLowerCase() : "";
+      const safeName = safeExts.has(ext) ? rawName : `${rawName.slice(0, 116)}.txt`;
+      const blob = new Blob([task.attachment.preview || ""], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = task.attachment.name;
+      a.download = safeName;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -136,7 +144,7 @@ export async function renderDetail(container, ctx, taskId) {
       if (!file) return;
       let preview = "";
       try {
-        preview = (await file.text()).slice(0, 300);
+        preview = (await file.slice(0, 1024).text()).slice(0, 300);
       } catch {
         preview = "[binary file]";
       }

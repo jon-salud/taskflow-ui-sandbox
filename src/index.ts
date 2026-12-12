@@ -18,6 +18,7 @@ import {
   ROW_COST,
   secondsUntilUtcMidnight,
   type BudgetEnv,
+  type SessionRowCounts,
 } from "./budget";
 import {
   addComment,
@@ -42,6 +43,7 @@ export interface Env extends BudgetEnv {
   DB: D1Database;
   ASSETS: Fetcher;
   API_LIMITER?: RateLimit;
+  HEAVY_LIMITER?: RateLimit;
   SANDBOX_SIGNING_SECRET: string;
   ENVIRONMENT?: string;
   SANDBOX_ENV?: string;
@@ -54,10 +56,21 @@ type AppVariables = {
   sessionId: string;
   bugModes: Set<string>;
   user: AuthUser;
+  parsedBody?: Record<string, unknown>;
 };
 
 const VALID_STATUSES = new Set<TaskStatus>(["todo", "in_progress", "review", "done"]);
 const VALID_PRIORITIES = new Set<TaskPriority>(["low", "medium", "high", "urgent"]);
+const SAFE_ATT_EXTS = new Set(["txt", "json", "csv", "md", "log", "png", "jpg", "jpeg", "pdf"]);
+const SAFE_ATT_MIMES = new Set([
+  "text/plain",
+  "text/csv",
+  "text/markdown",
+  "application/json",
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+]);
 const SUPPORTED_BUG_MODES = [
   "slow-hydration",
   "dom-reorder",
@@ -92,7 +105,13 @@ function parseBugModes(raw: string | undefined): Set<string> {
 }
 
 function getSigningSecret(env: Env): string {
-  return env.SANDBOX_SIGNING_SECRET || "local-dev-ui-sandbox-secret-change-in-prod";
+  if (env.SANDBOX_SIGNING_SECRET) {
+    return env.SANDBOX_SIGNING_SECRET;
+  }
+  if (env.ENVIRONMENT === "local") {
+    return "local-dev-ui-sandbox-secret-change-in-prod";
+  }
+  throw new Error("SANDBOX_SIGNING_SECRET is required in non-local environments");
 }
 
 function getTtlHours(env: Env): number {
@@ -116,16 +135,50 @@ function quotaExceededResponse(c: Context<{ Bindings: Env; Variables: AppVariabl
   );
 }
 
+async function checkHeavyLimit(
+  c: Context<{ Bindings: Env; Variables: AppVariables }>,
+): Promise<Response | null> {
+  if (c.env.ENVIRONMENT !== "local" && !c.env.HEAVY_LIMITER) {
+    c.header("Retry-After", "60");
+    return c.json(
+      { error: "RATE_LIMITER_UNAVAILABLE", message: "Heavy-request protection is unavailable." },
+      503,
+    );
+  }
+  if (c.env.ENVIRONMENT !== "local" && c.env.HEAVY_LIMITER) {
+    const ip = c.req.header("CF-Connecting-IP") || "unknown";
+    const { success } = await c.env.HEAVY_LIMITER.limit({ key: `ip:${ip}` });
+    if (!success) {
+      c.header("Retry-After", "60");
+      return c.json(
+        {
+          error: "RATE_LIMITED",
+          message: "Too many heavy or session-creating requests from this IP. Pause briefly or run the Local Twin.",
+        },
+        429,
+      );
+    }
+  }
+  return null;
+}
+
 async function chargeAndEnsureSession(
   c: Context<{ Bindings: Env; Variables: AppVariables }>,
   baseCost: number,
   seedSessionIfMissing = true,
+  prefetchedCounts?: SessionRowCounts,
 ): Promise<Response | null> {
   const cfg = getBudgetConfig(c.env);
   const sessionId = parseSessionId(c.req.header("X-Session-Id"));
   const counts = seedSessionIfMissing
-    ? await getSessionRowCounts(c.env.DB, sessionId)
+    ? (prefetchedCounts ?? (await getSessionRowCounts(c.env.DB, sessionId)))
     : { exists: true, expired: false, sessions: 0, tasks: 0, comments: 0 };
+
+  const needsSeed = seedSessionIfMissing && (!counts.exists || counts.expired);
+  if (needsSeed) {
+    const limited = await checkHeavyLimit(c);
+    if (limited) return limited;
+  }
 
   let extraCost = 0;
   if (seedSessionIfMissing) {
@@ -140,19 +193,31 @@ async function chargeAndEnsureSession(
   if (!result.allowed) {
     return quotaExceededResponse(c, result.reason);
   }
-  if (seedSessionIfMissing && (!counts.exists || counts.expired)) {
+  if (needsSeed) {
     await ensureSession(c.env.DB, sessionId, getTtlHours(c.env));
   }
   c.set("sessionId", sessionId);
   return null;
 }
 
-// Zero-write per-IP rate limit and payload guard first
+// Baseline security headers, zero-write per-IP rate limit, and streaming payload guard
 app.use("/api/*", async (c, next) => {
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("Cache-Control", "no-store");
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("X-Frame-Options", "DENY");
+
+  if (c.env.ENVIRONMENT !== "local" && !c.env.API_LIMITER) {
+    return c.json(
+      { error: "RATE_LIMITER_UNAVAILABLE", message: "API request protection is unavailable." },
+      503,
+    );
+  }
   if (c.env.ENVIRONMENT !== "local" && c.env.API_LIMITER) {
     const ip = c.req.header("CF-Connecting-IP") || "unknown";
     const { success } = await c.env.API_LIMITER.limit({ key: `ip:${ip}` });
     if (!success) {
+      c.header("Retry-After", "60");
       return c.json(
         {
           error: "RATE_LIMITED",
@@ -163,10 +228,59 @@ app.use("/api/*", async (c, next) => {
     }
   }
 
-  const maxBytes = Number.parseInt(c.env.MAX_BODY_BYTES || "32768", 10);
-  const contentLength = Number.parseInt(c.req.header("Content-Length") || "0", 10);
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    return c.json({ error: "PAYLOAD_TOO_LARGE", maxBytes }, 413);
+  if (["POST", "PUT", "PATCH"].includes(c.req.method)) {
+    const parsedMax = Number.parseInt(c.env.MAX_BODY_BYTES || "32768", 10);
+    const maxBytes = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 32768;
+    const contentLengthHeader = c.req.header("Content-Length");
+    if (contentLengthHeader) {
+      const contentLength = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        return c.json({ error: "PAYLOAD_TOO_LARGE", maxBytes }, 413);
+      }
+    }
+
+    const bodyStream = c.req.raw.body;
+    if (!bodyStream) {
+      c.set("parsedBody", {});
+    } else {
+      const reader = bodyStream.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel();
+            return c.json({ error: "PAYLOAD_TOO_LARGE", maxBytes }, 413);
+          }
+          chunks.push(value);
+        }
+      }
+
+      if (totalBytes === 0) {
+        c.set("parsedBody", {});
+      } else {
+        const combined = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          combined.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        try {
+          const text = new TextDecoder().decode(combined);
+          const parsed = JSON.parse(text) as unknown;
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            return c.json({ error: "INVALID_JSON", message: "Request body must be a JSON object." }, 400);
+          }
+          c.set("parsedBody", parsed as Record<string, unknown>);
+        } catch {
+          return c.json({ error: "INVALID_JSON", message: "Malformed JSON request body." }, 400);
+        }
+      }
+    }
   }
 
   c.set("bugModes", parseBugModes(c.req.header("X-Bug-Mode")));
@@ -196,13 +310,22 @@ app.get("/api/auth/demo-accounts", (c) => {
 });
 
 app.post("/api/auth/login", async (c) => {
-  const denied = await chargeAndEnsureSession(c, ROW_COST.readOnly, false);
-  if (denied) return denied;
+  const limited = await checkHeavyLimit(c);
+  if (limited) return limited;
 
-  const body = await c.req.json<{ email?: string; password?: string }>().catch(() => null);
-  if (!body || typeof body.email !== "string" || typeof body.password !== "string") {
+  const body = c.get("parsedBody") ?? {};
+  if (typeof body.email !== "string" || typeof body.password !== "string" || !body.email.trim() || !body.password) {
     return c.json({ error: "INVALID_BODY", message: "Email and password are required." }, 400);
   }
+  if (body.email.length > 120 || body.password.length > 128) {
+    return c.json(
+      { error: "VALIDATION_ERROR", message: "Email must be <= 120 characters and password <= 128 characters." },
+      400,
+    );
+  }
+
+  const denied = await chargeAndEnsureSession(c, ROW_COST.readOnly, false);
+  if (denied) return denied;
 
   const user = await authenticateDemoUser(body.email, body.password);
   if (!user) {
@@ -264,6 +387,9 @@ app.get("/api/auth/me", async (c) => {
 app.post("/api/session/reset", async (c) => {
   const authError = await requireAuth(c);
   if (authError) return authError;
+
+  const limited = await checkHeavyLimit(c);
+  if (limited) return limited;
 
   const cfg = getBudgetConfig(c.env);
   const sessionId = c.get("sessionId");
@@ -332,11 +458,21 @@ app.get("/api/tasks/:id", async (c) => {
 function sanitizeAttachment(raw: unknown): AttachmentMeta | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.name !== "string" || !r.name.trim()) return null;
+  if (typeof r.name !== "string") return null;
+  const cleanedName = r.name.replace(/[\u0000-\u001f\u007f/\\]/g, "_").trim().slice(0, 120);
+  if (!cleanedName) return null;
+
+  const lastDot = cleanedName.lastIndexOf(".");
+  const ext = lastDot > 0 ? cleanedName.slice(lastDot + 1).toLowerCase() : "";
+  const safeName = SAFE_ATT_EXTS.has(ext) ? cleanedName : `${cleanedName.slice(0, 116)}.txt`;
+
+  const rawMime = typeof r.mimeType === "string" ? r.mimeType.trim().toLowerCase().slice(0, 80) : "";
+  const safeMime = SAFE_ATT_MIMES.has(rawMime) ? rawMime : "text/plain";
+
   return {
-    name: r.name.trim().slice(0, 120),
+    name: safeName,
     size: typeof r.size === "number" && r.size >= 0 ? Math.min(r.size, 10_000_000) : 0,
-    mimeType: typeof r.mimeType === "string" ? r.mimeType.slice(0, 80) : "application/octet-stream",
+    mimeType: safeMime,
     preview: typeof r.preview === "string" ? r.preview.slice(0, 400) : "",
   };
 }
@@ -358,8 +494,8 @@ app.post("/api/tasks", async (c) => {
     );
   }
 
-  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
-  const title = typeof body?.title === "string" ? body.title.trim() : "";
+  const body = c.get("parsedBody") ?? {};
+  const title = typeof body.title === "string" ? body.title.trim() : "";
   if (title.length < 3) {
     return c.json({ error: "VALIDATION_ERROR", message: "Task title must be at least 3 characters." }, 400);
   }
@@ -375,27 +511,30 @@ app.post("/api/tasks", async (c) => {
     );
   }
 
-  const denied = await chargeAndEnsureSession(c, ROW_COST.taskInsert, true);
+  const denied = await chargeAndEnsureSession(c, ROW_COST.taskInsert, true, sessionCounts);
   if (denied) return denied;
 
   const status: TaskStatus =
-    typeof body?.status === "string" && VALID_STATUSES.has(body.status as TaskStatus)
+    typeof body.status === "string" && VALID_STATUSES.has(body.status as TaskStatus)
       ? (body.status as TaskStatus)
       : "todo";
   const priority: TaskPriority =
-    typeof body?.priority === "string" && VALID_PRIORITIES.has(body.priority as TaskPriority)
+    typeof body.priority === "string" && VALID_PRIORITIES.has(body.priority as TaskPriority)
       ? (body.priority as TaskPriority)
       : "medium";
-  const description = typeof body?.description === "string" ? body.description.trim().slice(0, 1000) : "";
-  const assignee = typeof body?.assignee === "string" && body.assignee.trim() ? body.assignee.trim() : user.email;
-  const dueDate = typeof body?.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate) ? body.dueDate : null;
-  const tags = Array.isArray(body?.tags)
+  const description = typeof body.description === "string" ? body.description.trim().slice(0, 1000) : "";
+  const assignee =
+    typeof body.assignee === "string" && body.assignee.trim()
+      ? body.assignee.trim().slice(0, 120)
+      : user.email;
+  const dueDate = typeof body.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate) ? body.dueDate : null;
+  const tags = Array.isArray(body.tags)
     ? body.tags
         .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
         .map((t) => t.trim().slice(0, 24))
         .slice(0, 6)
     : [];
-  const attachment = sanitizeAttachment(body?.attachment);
+  const attachment = sanitizeAttachment(body.attachment);
 
   const task = await createTask(c.env.DB, c.get("sessionId"), {
     tenantId: user.tenantId,
@@ -430,12 +569,7 @@ app.patch("/api/tasks/:id", async (c) => {
     );
   }
 
-  const denied = await chargeAndEnsureSession(c, ROW_COST.taskUpdate, true);
-  if (denied) return denied;
-
-  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
-  if (!body) return c.json({ error: "INVALID_BODY" }, 400);
-
+  const body = c.get("parsedBody") ?? {};
   const patch: Parameters<typeof updateTask>[4] = {};
   if (typeof body.title === "string") {
     const trimmed = body.title.trim();
@@ -451,7 +585,9 @@ app.patch("/api/tasks/:id", async (c) => {
   if (typeof body.priority === "string" && VALID_PRIORITIES.has(body.priority as TaskPriority)) {
     patch.priority = body.priority as TaskPriority;
   }
-  if (typeof body.assignee === "string" && body.assignee.trim()) patch.assignee = body.assignee.trim();
+  if (typeof body.assignee === "string" && body.assignee.trim()) {
+    patch.assignee = body.assignee.trim().slice(0, 120);
+  }
   if (body.dueDate === null || (typeof body.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate))) {
     patch.dueDate = body.dueDate;
   }
@@ -464,6 +600,9 @@ app.patch("/api/tasks/:id", async (c) => {
   if (body.attachment !== undefined) {
     patch.attachment = sanitizeAttachment(body.attachment);
   }
+
+  const denied = await chargeAndEnsureSession(c, ROW_COST.taskUpdate, true);
+  if (denied) return denied;
 
   const updated = await updateTask(
     c.env.DB,
@@ -521,12 +660,21 @@ app.post("/api/tasks/bulk", async (c) => {
     return c.json({ error: "SIMULATED_500", message: "Simulated server failure." }, 500);
   }
 
-  const body = await c.req.json<{ action?: string; ids?: string[]; status?: TaskStatus }>().catch(() => null);
-  const ids = Array.isArray(body?.ids) ? [...new Set(body.ids.filter(Boolean))].slice(0, 10) : [];
+  const limited = await checkHeavyLimit(c);
+  if (limited) return limited;
+
+  const body = c.get("parsedBody") ?? {};
+  const rawIds = Array.isArray(body.ids)
+    ? body.ids
+        .slice(0, 50)
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0 && id.length <= 64)
+    : [];
+  const ids = [...new Set(rawIds)].slice(0, 10);
   if (ids.length === 0) return c.json({ error: "VALIDATION_ERROR", message: "Select at least one task." }, 400);
 
-  const isStatusAction = body?.action === "status" && Boolean(body.status && VALID_STATUSES.has(body.status));
-  const isDeleteAction = body?.action === "delete";
+  const statusVal = typeof body.status === "string" ? (body.status as TaskStatus) : undefined;
+  const isStatusAction = body.action === "status" && Boolean(statusVal && VALID_STATUSES.has(statusVal));
+  const isDeleteAction = body.action === "delete";
   if (!isStatusAction && !isDeleteAction) {
     return c.json({ error: "VALIDATION_ERROR", message: "Invalid bulk action." }, 400);
   }
@@ -543,9 +691,9 @@ app.post("/api/tasks/bulk", async (c) => {
   if (denied) return denied;
 
   let affected = 0;
-  if (isStatusAction && body?.status) {
+  if (isStatusAction && statusVal) {
     for (const id of ids) {
-      const updated = await updateTask(c.env.DB, sessionId, id, user.tenantId, { status: body.status });
+      const updated = await updateTask(c.env.DB, sessionId, id, user.tenantId, { status: statusVal });
       if (updated) affected += 1;
     }
   } else {
@@ -567,8 +715,8 @@ app.post("/api/tasks/:id/comments", async (c) => {
     return c.json({ error: "FORBIDDEN", message: "Viewer role cannot add comments." }, 403);
   }
 
-  const body = await c.req.json<{ body?: string }>().catch(() => null);
-  const text = typeof body?.body === "string" ? body.body.trim() : "";
+  const body = c.get("parsedBody") ?? {};
+  const text = typeof body.body === "string" ? body.body.trim() : "";
   if (!text) return c.json({ error: "VALIDATION_ERROR", message: "Comment cannot be empty." }, 400);
 
   const sessionId = c.get("sessionId");
@@ -655,6 +803,17 @@ app.get("*", async (c) => {
     return c.env.ASSETS.fetch(c.req.raw);
   }
   return c.text("TaskFlow UI Sandbox assets binding unavailable.", 500);
+});
+
+app.onError((err, c) => {
+  console.error(
+    JSON.stringify({
+      message: "unhandled ui sandbox error",
+      path: c.req.path,
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+  return c.json({ error: "INTERNAL_ERROR", message: "An unexpected sandbox error occurred." }, 500);
 });
 
 export default {

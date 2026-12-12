@@ -183,12 +183,12 @@ async function seedSessionData(
   const expiresAt = nowMs + ttlHours * 3600 * 1000;
   const iso = (offsetMinutes: number) => new Date(nowMs - offsetMinutes * 60_000).toISOString();
 
-  const insertTaskSql = `INSERT INTO tasks (
+  const insertTaskSql = `INSERT OR IGNORE INTO tasks (
     id, session_id, tenant_id, title, description, status, priority, assignee,
     tags_json, due_date, attachment_json, created_by, created_at, updated_at
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-  const insertCommentSql = `INSERT INTO task_comments (
+  const insertCommentSql = `INSERT OR IGNORE INTO task_comments (
     id, session_id, task_id, tenant_id, author_email, body, created_at
   ) VALUES (?, ?, ?, ?, ?, ?, ?)`;
 
@@ -409,7 +409,7 @@ export async function listTasks(
   let items = (rowsRes.results ?? []).map(rowToTask);
 
   if (opts.search && opts.search.trim()) {
-    const q = opts.search.trim().toLowerCase();
+    const q = opts.search.trim().slice(0, 100).toLowerCase();
     items = items.filter(
       (t) =>
         t.title.toLowerCase().includes(q) ||
@@ -668,6 +668,7 @@ export interface PurgeResult {
 export async function purgeExpiredSessions(
   db: D1Database,
   cfg: BudgetConfig,
+  maxRunRows = 5000,
 ): Promise<PurgeResult> {
   const nowMs = Date.now();
   const expired = await db
@@ -683,6 +684,11 @@ export async function purgeExpiredSessions(
   for (const sid of ids) {
     const counts = await getSessionRowCounts(db, sid);
     const neededRows = ROW_COST.budgetUpdate + calcSessionClearRows(counts);
+    if (neededRows > maxRunRows || reservedRows + neededRows > maxRunRows) {
+      stoppedOnBudget = true;
+      break;
+    }
+
     const reservation = await reserveRows(db, cfg, neededRows);
     if (!reservation.allowed) {
       stoppedOnBudget = true;

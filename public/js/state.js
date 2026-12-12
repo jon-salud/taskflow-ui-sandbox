@@ -24,7 +24,11 @@ function initSessionId() {
   if (existing && /^[a-zA-Z0-9_-]{4,64}$/.test(existing)) {
     return existing;
   }
-  const generated = "sess_" + Math.random().toString(36).slice(2, 10);
+  const generated =
+    "sess_" +
+    (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 10));
   sessionStorage.setItem(SESSION_KEY, generated);
   return generated;
 }

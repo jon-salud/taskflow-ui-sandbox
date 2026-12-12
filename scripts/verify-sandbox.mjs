@@ -53,6 +53,9 @@ async function runTests() {
     ["/styles.css", "text/css"],
     ["/iframe-widget.html", "text/html"],
     ["/preview.html", "text/html"],
+    ["/js/theme-init.js", "javascript"],
+    ["/js/preview.js", "javascript"],
+    ["/js/iframe-widget.js", "javascript"],
     ["/fonts/inter-latin-wght-normal.woff2", "font/woff2"],
   ]) {
     const r = await fetch(`${BASE_URL}${path}`);
@@ -60,6 +63,21 @@ async function runTests() {
     const ct = r.headers.get("content-type") || "";
     assert.ok(ct.includes(expectedMime) || path.endsWith(".woff2"), `Unexpected content-type for ${path}: ${ct}`);
   }
+
+  // 2b. Static and API security headers
+  const rootRes = await fetch(`${BASE_URL}/`);
+  assert.equal(rootRes.headers.get("x-frame-options"), "DENY");
+  assert.ok(rootRes.headers.get("content-security-policy")?.includes("script-src 'self'"));
+
+  const widgetRes = await fetch(`${BASE_URL}/iframe-widget.html`);
+  assert.equal(widgetRes.headers.get("x-frame-options"), "SAMEORIGIN");
+  assert.ok(!widgetRes.headers.get("x-frame-options")?.includes("DENY"));
+  assert.ok(widgetRes.headers.get("content-security-policy")?.includes("frame-ancestors 'self'"));
+
+  const healthRes = await fetch(`${BASE_URL}/api/health`);
+  assert.equal(healthRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(healthRes.headers.get("cache-control"), "no-store");
+  assert.equal(healthRes.headers.get("x-frame-options"), "DENY");
 
   // 3. Multi-role authentication & invalid password check
   const bad = await login("alice@acme.test", "wrong-pass", "sess-verify-a");
@@ -230,6 +248,53 @@ async function runTests() {
   const shortMs = Date.now() - t0;
   assert.equal(raceShort.res.status, 200);
   assert.ok(shortMs >= 250, `Expected race-condition delay >=250ms, got ${shortMs}ms`);
+
+  // 7. Hardening checks: chunked >32KB body 413, assignee truncation, attachment sanitization
+  const oversizedPayload = JSON.stringify({ title: "Chunked too big", description: "x".repeat(34000) });
+  const chunkStream = new ReadableStream({
+    start(controller) {
+      const encoded = new TextEncoder().encode(oversizedPayload);
+      for (let i = 0; i < encoded.length; i += 4096) {
+        controller.enqueue(encoded.slice(i, i + 4096));
+      }
+      controller.close();
+    },
+  });
+  const chunked413 = await fetch(`${BASE_URL}/api/tasks`, {
+    method: "POST",
+    duplex: "half",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${alice.body.token}`,
+      "X-Session-Id": "sess-verify-a",
+    },
+    body: chunkStream,
+  });
+  assert.equal(chunked413.status, 413, `Expected chunked >32KB body to return 413, got ${chunked413.status}`);
+
+  const hardenedTask = await jsonReq("/api/tasks", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${alice.body.token}`,
+      "X-Session-Id": "sess-verify-a",
+    },
+    body: JSON.stringify({
+      title: "Hardened assignee and attachment",
+      assignee: "a".repeat(200),
+      attachment: {
+        name: "../../evil.html",
+        size: 42,
+        mimeType: "text/html",
+        preview: "<script>alert(1)</script>",
+      },
+    }),
+  });
+  assert.equal(hardenedTask.res.status, 201);
+  assert.equal(hardenedTask.body.task.assignee.length, 120);
+  assert.equal(hardenedTask.body.task.attachment.mimeType, "text/plain");
+  assert.ok(!hardenedTask.body.task.attachment.name.includes("/"));
+  assert.ok(hardenedTask.body.task.attachment.name.endsWith(".txt"));
 
   // Clean reset
   const reset = await jsonReq("/api/session/reset", {

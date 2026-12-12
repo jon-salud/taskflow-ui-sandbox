@@ -101,7 +101,7 @@ export function renderLogin(container, ctx) {
       ctx.syncShell();
       ctx.toast(`Signed in as ${data.user.email} (${data.user.role})`);
       const next = params.get("next");
-      ctx.navigate(next && next.startsWith("/") ? next : "/board");
+      ctx.navigate(next && next.startsWith("/") && !next.startsWith("//") ? next : "/board");
     } catch (err) {
       errEl.textContent = err.message;
       errEl.hidden = false;

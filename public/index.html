@@ -5,14 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>TaskFlow UI Sandbox · Playwright E2E Lab</title>
     <link rel="stylesheet" href="/styles.css" />
-    <script>
-      try {
-        const t = localStorage.getItem("tf-ui.theme");
-        document.documentElement.dataset.theme = t === "light" ? "light" : "dark";
-      } catch {
-        document.documentElement.dataset.theme = "dark";
-      }
-    </script>
+    <script src="/js/theme-init.js"></script>
   </head>
   <body>
     <header class="shell-header">

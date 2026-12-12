@@ -206,7 +206,12 @@ async function route() {
   } else if (activePath === "/admin") {
     await renderAdmin(appEl, ctx);
   } else if (activePath.startsWith("/tasks/")) {
-    const taskId = decodeURIComponent(activePath.slice("/tasks/".length));
+    let taskId = "";
+    try {
+      taskId = decodeURIComponent(activePath.slice("/tasks/".length));
+    } catch {
+      taskId = activePath.slice("/tasks/".length);
+    }
     await renderDetail(appEl, ctx, taskId);
   } else {
     await renderBoard(appEl, ctx);

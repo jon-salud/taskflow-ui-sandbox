@@ -1,0 +1,27 @@
+{
+  "name": "TaskFlow UI + API Playwright Sandbox",
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "24"
+    },
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "postCreateCommand": "bash -lc '[ -f .dev.vars ] || cp .dev.vars.example .dev.vars; npm ci && npm run types && npx wrangler d1 migrations apply DB --local -y'",
+  "forwardPorts": [8789],
+  "portsAttributes": {
+    "8789": {
+      "label": "TaskFlow UI Sandbox",
+      "onAutoForward": "notify"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}

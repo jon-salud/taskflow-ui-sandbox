@@ -1,0 +1,9 @@
+.DS_Store
+node_modules/
+.wrangler/
+.dev.vars
+playwright-report/
+test-results/
+playwright/.auth/
+.venv/
+__pycache__/

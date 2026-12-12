@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TaskFlow UI Sandbox · Playwright E2E Lab</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      try {
+        const t = localStorage.getItem("tf-ui.theme");
+        document.documentElement.dataset.theme = t === "light" ? "light" : "dark";
+      } catch {
+        document.documentElement.dataset.theme = "dark";
+      }
+    </script>
+  </head>
+  <body>
+    <header class="shell-header">
+      <a class="brand" href="/board" data-nav>
+        <span class="brand-mark" aria-hidden="true">TF</span>
+        <span>TaskFlow UI Sandbox</span>
+      </a>
+
+      <nav class="main-nav" aria-label="Main navigation">
+        <a class="nav-link" href="/board" data-nav>Board</a>
+        <a class="nav-link" href="/table" data-nav>Table</a>
+        <a class="nav-link" href="/wizard" data-nav>New Task Wizard</a>
+        <a class="nav-link" href="/visual" data-nav>Release Visuals</a>
+        <a class="nav-link" href="/admin" data-nav>Admin Audit</a>
+      </nav>
+
+      <div class="header-actions">
+        <span class="user-pill" id="header-user" hidden></span>
+        <button class="btn secondary sm" id="sandbox-controls-btn" type="button">
+          Sandbox Controls <span id="bug-count-badge">(0)</span>
+        </button>
+        <button class="btn secondary sm" id="theme-toggle" type="button" aria-pressed="true">
+          Light
+        </button>
+        <button class="btn secondary sm" id="logout-btn" type="button" hidden>Sign out</button>
+      </div>
+    </header>
+
+    <main id="app" class="app-main" tabindex="-1"></main>
+
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+    <div id="modal-backdrop" class="modal-backdrop" hidden>
+      <div
+        id="modal-card"
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="modal-title"
+      ></div>
+    </div>
+
+    <aside id="sandbox-drawer" class="drawer-backdrop" hidden aria-label="Sandbox Controls">
+      <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <h2 id="drawer-title" style="margin:0;font-size:16px;">Sandbox Controls</h2>
+          <button class="btn secondary sm" id="drawer-close-btn" type="button">Close</button>
+        </div>
+        <p style="font-size:12px;color:var(--muted);margin-top:0;">
+          Isolate state per context with <code>X-Session-Id</code> and toggle opt-in bug modes to prove
+          your Playwright suite catches real regressions.
+        </p>
+
+        <div class="field">
+          <label for="session-id-input">Active Session ID (<code>?session=</code>)</label>
+          <div style="display:flex;gap:8px;">
+            <input id="session-id-input" type="text" readonly />
+            <button class="btn secondary sm" id="session-reset-btn" type="button">Reset Seed</button>
+          </div>
+        </div>
+
+        <h3 style="font-size:13px;margin:16px 0 6px;">Opt-in UI &amp; API Bug Modes</h3>
+        <div id="bug-mode-list" class="bug-list"></div>
+      </div>
+    </aside>
+
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>
